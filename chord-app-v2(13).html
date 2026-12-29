@@ -380,6 +380,18 @@
   #toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
   #toast.success { border-color:var(--green); color:var(--green); }
   #toast.error { border-color:var(--accent2); color:var(--accent2); }
+
+  /* 下書き通知 */
+  .draft-note { display:none; align-items:center; gap:10px; flex-wrap:wrap; border:1px solid var(--accent); border-radius:8px; padding:8px 12px; margin-bottom:14px; font-size:12px; }
+  .draft-note span { flex:1; min-width:180px; }
+
+  /* PDF出力用（白地・画面外で描画） */
+  .pdf-page { position:fixed; left:-10000px; top:0; width:794px; padding:40px; box-sizing:border-box; background:#fff; color:#111; font-family:'Noto Sans JP',sans-serif; }
+  .pdf-title { font-size:22px; font-weight:700; margin-bottom:4px; }
+  .pdf-meta { font-size:12px; color:#555; margin-bottom:18px; }
+  .pdf-page .sheet-section-name { color:#111; background:#eee; border-left-color:#111; }
+  .pdf-page .chord-name, .pdf-page .chord-name.transposed { color:#0a58ca; background:none; }
+  .pdf-page .chord-char { color:#111; }
 </style>
 </head>
 <body>
@@ -470,6 +482,7 @@
     <div class="sheet-wrap">
       <div class="sheet-toolbar">
         <div class="sheet-label">🎵 コード＋歌詞</div>
+        <button class="btn secondary" onclick="openPdfModal()">📄 PDF</button>
         <div id="detail-updated" style="font-size:10px;color:var(--muted);font-family:'Space Mono',monospace"></div>
       </div>
       <div class="sheet-body" id="sheet-body"></div>
@@ -589,6 +602,7 @@
 <div class="modal-overlay" id="add-modal">
   <div class="modal">
     <h2 id="add-modal-title">新しい曲を追加</h2>
+    <div class="draft-note" id="draft-note"><span id="draft-note-text"></span><button class="btn secondary" onclick="discardDraft()">下書きを破棄</button></div>
     <div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap">
       <div class="form-group" style="flex:2;margin:0;min-width:140px">
         <label class="form-label">曲名</label>
@@ -706,6 +720,21 @@
     </div>
   </div>
 </div>
+
+
+<!-- PDF MODAL -->
+<div class="modal-overlay" id="pdf-modal">
+  <div class="modal" style="max-width:360px">
+    <h2>PDFにする</h2>
+    <div class="hint">今表示しているカポ・コードのまま出力します（A4縦）</div>
+    <div class="modal-actions" style="flex-direction:column">
+      <button class="btn pdf-btn" onclick="exportPdf('one')">1枚に収める</button>
+      <button class="btn pdf-btn" onclick="exportPdf('multi')">複数ページ（文字サイズそのまま）</button>
+      <button class="btn secondary" onclick="closeModal('pdf-modal')">キャンセル</button>
+    </div>
+  </div>
+</div>
+
 
 <div id="toast"></div>
 
@@ -1072,6 +1101,7 @@ function openAddModal() {
   document.getElementById('spotify-links-editor').innerHTML='';
   addSection();
   toggleModalDeleteBtn();
+  restoreDraft();
   document.getElementById('add-modal').classList.add('active');
 }
 window.openAddModal=openAddModal;
@@ -1102,8 +1132,9 @@ function openEditModalById(id) {
     div.innerHTML=buildSectionHTML(secId, sec.name, sec.lines||[]);
     document.getElementById('sections-editor').appendChild(div);
   });
-  document.getElementById('add-modal').classList.add('active');
   toggleModalDeleteBtn();
+  restoreDraft();
+  document.getElementById('add-modal').classList.add('active');
 }
 window.openEditModalById=openEditModalById;
 
@@ -1218,6 +1249,7 @@ async function submitSong() {
       await saveSong(data);
       showToast('曲を追加しました ✅','success');
     }
+    clearDraft();
     closeModal('add-modal');
   } catch(e) {
     showToast('保存に失敗しました: '+e.message,'error');
@@ -1311,7 +1343,10 @@ function switchTab(name,el) {
 }
 window.switchTab=switchTab;
 
-function closeModal(id) { document.getElementById(id).classList.remove('active'); }
+function closeModal(id) {
+  if (id==='add-modal') saveDraft();
+  document.getElementById(id).classList.remove('active');
+}
 window.closeModal=closeModal;
 
 // 編集モーダル内の削除ボタン：新規追加時は隠す
@@ -1660,7 +1695,156 @@ window.onDragLeave=onDragLeave;
 window.onDrop=onDrop;
 window.onSourceDragStart=onSourceDragStart;
 
-['add-modal','delete-modal','change-pin-modal','band-name-modal'].forEach(id=>{
+
+// ===================== 下書きオートセーブ（この端末のみ） =====================
+const addModal = document.getElementById('add-modal');
+let draftBase = null; // モーダルを開いた時点の内容
+
+const draftKey = () => 'chord_draft_' + (editingId || 'new');
+const val = id => document.getElementById(id).value;
+
+function readForm() {
+  return JSON.stringify({
+    title:val('new-title'), key:val('new-key'), bpm:val('new-bpm'), capo:val('new-capo'),
+    links:[...addModal.querySelectorAll('.spotify-url-input')].map(e=>e.value),
+    sections:[...addModal.querySelectorAll('.sec-row')].map(r=>({
+      name:r.querySelector('.sec-name-input').value, raw:r.querySelector('.sec-raw').value
+    }))
+  });
+}
+
+function writeForm(json) {
+  const f = JSON.parse(json);
+  ['title','key','bpm','capo'].forEach(k=>document.getElementById('new-'+k).value=f[k]);
+  document.getElementById('spotify-links-editor').innerHTML='';
+  f.links.forEach(()=>addSpotifyLink());
+  addModal.querySelectorAll('.spotify-url-input').forEach((e,i)=>e.value=f.links[i]);
+  document.getElementById('sections-editor').innerHTML='';
+  f.sections.forEach(sec=>{
+    addSection();
+    const row=document.getElementById('sec-'+sectionCount);
+    row.querySelector('.sec-name-input').value=sec.name;
+    row.querySelector('.sec-raw').value=sec.raw;
+  });
+}
+
+function saveDraft() {
+  if (draftBase===null || !addModal.classList.contains('active')) return;
+  const form = readForm();
+  try {
+    if (form===draftBase) localStorage.removeItem(draftKey());
+    else localStorage.setItem(draftKey(), JSON.stringify({base:draftBase, form}));
+  } catch(e) {}
+}
+
+function clearDraft() {
+  try { localStorage.removeItem(draftKey()); } catch(e) {}
+  draftBase = null;
+}
+
+function showDraftNote(msg) {
+  document.getElementById('draft-note').style.display = msg ? 'flex' : 'none';
+  document.getElementById('draft-note-text').textContent = msg;
+}
+
+function restoreDraft() {
+  showDraftNote('');
+  draftBase = readForm();
+  let d = null;
+  try { d = JSON.parse(localStorage.getItem(draftKey())); } catch(e) {}
+  if (!d) return;
+  const changed = d.base !== draftBase;
+  writeForm(d.form);
+  showDraftNote(changed
+    ? '下書きを復元しました。※下書きのあとに曲が更新されています。保存すると上書きされます'
+    : '保存前の下書きを復元しました');
+}
+
+window.discardDraft = function() {
+  clearDraft();
+  // 開き直して最新の内容にする
+  if (editingId) openEditModalById(editingId); else openAddModal();
+};
+
+['input','change','click'].forEach(t=>addModal.addEventListener(t, saveDraft));
+window.addEventListener('pagehide', saveDraft);
+
+// ===================== PDF =====================
+const loadScript = src => new Promise((ok,ng)=>{
+  if (document.querySelector(`script[src="${src}"]`)) return ok();
+  const el=document.createElement('script');
+  el.src=src; el.onload=ok; el.onerror=()=>{ el.remove(); ng(new Error('読み込み失敗')); };
+  document.head.appendChild(el);
+});
+
+window.openPdfModal = () => document.getElementById('pdf-modal').classList.add('active');
+
+function newPdfPage() {
+  const page=document.createElement('div');
+  page.className='pdf-page';
+  document.body.appendChild(page);
+  return page;
+}
+
+// 行の途中で切れないようにページ分け。見出しは必ず次の1行とセットにする
+function buildPdfPages(mode) {
+  const s=currentSong;
+  const head=`<div class="pdf-title">${esc(s.title)}</div><div class="pdf-meta">Key: ${esc(s.key||'?')}　BPM: ${s.bpm||0}　カポ: ${currentCapo}</div>`;
+  const blocks=[];
+  (s.sections||[]).forEach(sec=>{
+    const name=`<div class="sheet-section-name">${esc(sec.name)}</div>`;
+    const lines=(sec.lines||[]).map(renderUfretLine).filter(Boolean);
+    blocks.push(`<div>${name}${lines.shift()||''}</div>`);
+    lines.forEach((l,i)=>blocks.push(`<div>${l}</div>`));
+  });
+
+  const pages=[newPdfPage()];
+  pages[0].innerHTML=head;
+  const maxH = 794*297/210;
+  blocks.forEach(b=>{
+    let page=pages[pages.length-1];
+    page.insertAdjacentHTML('beforeend', b);
+    if (mode==='multi' && page.offsetHeight>maxH && page.querySelectorAll(':scope > div:not(.pdf-title):not(.pdf-meta)').length>1) {
+      const last=page.lastElementChild;
+      page=newPdfPage();
+      page.appendChild(last);
+      pages.push(page);
+    }
+  });
+  return pages;
+}
+
+window.exportPdf = async function(mode) {
+  if (!currentSong) return;
+  const buttons=document.querySelectorAll('.pdf-btn');
+  buttons.forEach(b=>b.disabled=true);
+  showToast('PDFを作成中...');
+  let pages=[];
+  try {
+    await loadScript('https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js');
+    await loadScript('https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js');
+    await document.fonts.ready;
+    pages=buildPdfPages(mode);
+    const pdf=new window.jspdf.jsPDF({unit:'mm', format:'a4'});
+    for (let i=0;i<pages.length;i++) {
+      const canvas=await window.html2canvas(pages[i], {scale:2, backgroundColor:'#fff'});
+      const ratio=Math.min(210/canvas.width, 297/canvas.height);
+      const w=canvas.width*ratio, h=canvas.height*ratio;
+      if (i) pdf.addPage();
+      pdf.addImage(canvas.toDataURL('image/jpeg',0.92), 'JPEG', (210-w)/2, 0, w, h);
+    }
+    pdf.save(`${currentSong.title.replace(/[\\/:*?"<>|]/g,'_')}.pdf`);
+    closeModal('pdf-modal');
+    showToast(`PDFを作成しました（${pages.length}ページ）✅`,'success');
+  } catch(e) {
+    showToast('PDF作成に失敗しました: '+e.message,'error');
+  } finally {
+    pages.forEach(p=>p.remove());
+    buttons.forEach(b=>b.disabled=false);
+  }
+};
+
+['add-modal','delete-modal','change-pin-modal','band-name-modal','pdf-modal'].forEach(id=>{
   document.getElementById(id).addEventListener('click',e=>{ if(e.target.id===id) closeModal(id); });
 });
 </script>
