@@ -392,6 +392,22 @@
   .pdf-page .sheet-section-name { color:#111; background:#eee; border-left-color:#111; }
   .pdf-page .chord-name, .pdf-page .chord-name.transposed { color:#0a58ca; background:none; }
   .pdf-page .chord-char { color:#111; }
+
+  /* PDF 1枚モード：文字をできるだけ大きく */
+  .pdf-page.pdf-one { padding:28px; }
+  .pdf-one .pdf-title { font-size:20px; margin:0; }
+  .pdf-one .pdf-meta { font-size:11px; margin-bottom:8px; }
+  .pdf-cols { display:flex; gap:18px; align-items:flex-start; }
+  .pdf-col { flex:1; min-width:0; }
+  .pdf-row { display:flex; gap:6px; padding-bottom:calc(var(--f) * .2); }
+  .pdf-row.sec-start { border-top:1px solid #bbb; padding-top:calc(var(--f) * .15); }
+  .pdf-label { width:calc(var(--f) * 2.8); flex-shrink:0; font-size:calc(var(--f) * .6); font-weight:700; line-height:1.3; overflow-wrap:anywhere; }
+  .pdf-one .chord-line-wrap { flex:1; min-width:0; margin:0; }
+  .pdf-one.nowrap .chord-line-wrap { flex-wrap:nowrap; }
+  .pdf-one.nowrap .chord-unit { flex-shrink:0; }
+  .pdf-one .chord-char { font-size:var(--f); line-height:1.25; }
+  .pdf-one .chord-name { font-size:calc(var(--f) * .65); line-height:1.15; min-height:0; padding:0; margin:0; width:0; }
+  .pdf-one .chord-unit.has-chord { margin:0; }
 </style>
 </head>
 <body>
@@ -1786,10 +1802,63 @@ function newPdfPage() {
   return page;
 }
 
+// 1枚モード：1段と2段を試して、文字が一番大きくなる方を使う
+function buildOnePage(head) {
+  const rows=[];
+  (currentSong.sections||[]).forEach(sec=>{
+    const lines=(sec.lines||[]).map(renderUfretLine).filter(Boolean);
+    (lines.length?lines:['']).forEach((l,i)=>rows.push(
+      `<div class="pdf-row${i?'':' sec-start'}"><div class="pdf-label">${i?'':esc(sec.name)}</div>${l}</div>`));
+  });
+  const page=newPdfPage();
+  page.classList.add('pdf-one');
+  const maxH=Math.floor(794*297/210);
+
+  const layout=(cols,f)=>{
+    page.style.setProperty('--f', f+'px');
+    page.innerHTML=head+`<div class="pdf-cols">${'<div class="pdf-col"></div>'.repeat(cols)}</div>`;
+    const col=page.querySelectorAll('.pdf-col');
+    col[0].innerHTML=rows.join('');
+    if (cols===2) {
+      const half=col[0].offsetHeight/2;
+      const all=[...col[0].children];
+      const at=all.findIndex(r=>r.offsetTop-all[0].offsetTop+r.offsetHeight/2>half);
+      if (at>0) all.slice(at).forEach(r=>col[1].appendChild(r));
+    }
+    // コードは歌詞の上にはみ出させて字間を詰め、コード同士が重なる所だけ広げる
+    page.querySelectorAll('.chord-line-wrap').forEach(line=>{
+      let prev=null;
+      line.querySelectorAll('.chord-name:not(.empty)').forEach(c=>{
+        if (prev) {
+          const a=prev.getBoundingClientRect(), b=c.getBoundingClientRect();
+          const need=a.left+prev.scrollWidth+f*.3-b.left;
+          if (Math.abs(a.top-b.top)<2 && need>0) c.parentElement.style.paddingLeft=need+'px';
+        }
+        prev=c;
+      });
+    });
+    const overflow=page.classList.contains('nowrap') && [...page.querySelectorAll('.chord-line-wrap')].some(e=>e.scrollWidth>e.clientWidth+1);
+    return page.offsetHeight<=maxH && !overflow;
+  };
+  const largest=cols=>{
+    let lo=6, hi=32;
+    for (let i=0;i<9;i++) { const mid=(lo+hi)/2; if (layout(cols,mid)) lo=mid; else hi=mid; }
+    return lo;
+  };
+  const best=()=>{ const one=largest(1), two=largest(2); return two>one ? [2,two] : [1,one]; };
+  // まずは歌詞を途中で折り返さない。極端に小さくなる場合だけ折り返しを許可
+  page.classList.add('nowrap');
+  let [cols,f]=best();
+  if (f<11) { page.classList.remove('nowrap'); [cols,f]=best(); }
+  layout(cols,f);
+  return page;
+}
+
 // 行の途中で切れないようにページ分け。見出しは必ず次の1行とセットにする
 function buildPdfPages(mode) {
   const s=currentSong;
   const head=`<div class="pdf-title">${esc(s.title)}</div><div class="pdf-meta">Key: ${esc(s.key||'?')}　BPM: ${s.bpm||0}　カポ: ${currentCapo}</div>`;
+  if (mode==='one') return [buildOnePage(head)];
   const blocks=[];
   (s.sections||[]).forEach(sec=>{
     const name=`<div class="sheet-section-name">${esc(sec.name)}</div>`;
@@ -1804,7 +1873,7 @@ function buildPdfPages(mode) {
   blocks.forEach(b=>{
     let page=pages[pages.length-1];
     page.insertAdjacentHTML('beforeend', b);
-    if (mode==='multi' && page.offsetHeight>maxH && page.querySelectorAll(':scope > div:not(.pdf-title):not(.pdf-meta)').length>1) {
+    if (page.offsetHeight>maxH && page.querySelectorAll(':scope > div:not(.pdf-title):not(.pdf-meta)').length>1) {
       const last=page.lastElementChild;
       page=newPdfPage();
       page.appendChild(last);
